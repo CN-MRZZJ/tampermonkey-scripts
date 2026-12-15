@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BISTU教务系统一键评教
 // @namespace    https://github.com/CN-MRZZJ/tampermonkey-scripts
-// @version      4.0.0
+// @version      4.0.1
 // @description  在BISTU（北京信息科技大学）教务系统评教页面右侧添加一键评教按钮，自动选中所有评教选项。适配旧版 wspjyyapp 与新版 pjapp（我的评教）问卷
 // @author       MRZZJ
 // @match        https://jwxt.bistu.edu.cn/jwapp/sys/wspjyyapp/*
@@ -112,6 +112,27 @@
     }
 
     /**
+     * 获取新版问卷的 Vue 根实例。
+     * 新版问卷每次选中选项都会触发一次同步 AJAX（保存+算分），
+     * 批量选中 170 组会串行发起 170 次同步请求导致页面假死；
+     * 因此需要在批量操作期间临时屏蔽该回调，结束后统一计算一次。
+     * @returns {object|null}
+     */
+    function findWjtxVm() {
+        const anchor = document.querySelector('.wjtxQuestionContainer')
+            || document.querySelector('#wjtxRoot')
+            || document.querySelector('#wjtx-root');
+        let el = anchor;
+        while (el) {
+            if (el.__vue__ && Array.isArray(el.__vue__.teachers)) {
+                return el.__vue__;
+            }
+            el = el.parentElement;
+        }
+        return null;
+    }
+
+    /**
      * 新版 pjapp（我的评教 / 填写问卷）处理逻辑
      * @returns {{selected: number, skipped: number, total: number, radios: number}|null}
      */
@@ -127,27 +148,56 @@
         let total = 0;
         let radioCount = 0;
 
-        wrappers.forEach(wrapper => {
-            const radios = Array.from(wrapper.querySelectorAll('.wjtxRadioButton[role="radio"]'));
-            if (radios.length === 0) {
-                // 主观题（textarea）等非选择题，跳过
-                return;
-            }
-            total++;
+        // 批量操作前屏蔽站点的同步保存/算分回调，避免连续同步 XHR 卡死页面
+        const vm = findWjtxVm();
+        if (!vm) {
+            // 找不到 Vue 实例时不能安全地屏蔽同步回调，放弃批量点击以免页面假死
+            return { aborted: true, selected: 0, skipped: 0, total: 0, radios: 0 };
+        }
+        let originalCalc = null;
+        if (vm && typeof vm.onCalculateScore === 'function') {
+            originalCalc = vm.onCalculateScore;
+            vm.onCalculateScore = function() {
+                return vm.teacherScore;
+            };
+        }
 
-            // 已有作答的题组不覆盖，保留用户已选结果
-            if (radios.some(isRadioChecked)) {
-                skipped++;
-                return;
-            }
+        try {
+            wrappers.forEach(wrapper => {
+                const radios = Array.from(wrapper.querySelectorAll('.wjtxRadioButton[role="radio"]'));
+                if (radios.length === 0) {
+                    // 主观题（textarea）等非选择题，跳过
+                    return;
+                }
+                total++;
 
-            const target = pickBestRadio(radios);
-            if (target) {
-                clickRadio(target);
-                selected++;
-                radioCount += radios.length;
+                // 已有作答的题组不覆盖，保留用户已选结果
+                if (radios.some(isRadioChecked)) {
+                    skipped++;
+                    return;
+                }
+
+                const target = pickBestRadio(radios);
+                if (target) {
+                    clickRadio(target);
+                    selected++;
+                    radioCount += radios.length;
+                }
+            });
+        } finally {
+            if (originalCalc) {
+                vm.onCalculateScore = originalCalc;
             }
-        });
+        }
+
+        // 恢复回调后统一保存、算分一次（与手动完成最后一题的行为一致）
+        if (originalCalc && selected > 0) {
+            try {
+                vm.calculateScore();
+            } catch (error) {
+                console.warn('恢复后统一保存/算分失败：', error);
+            }
+        }
 
         if (total === 0) {
             return null;
@@ -229,6 +279,11 @@
             try {
                 // 优先处理新版 pjapp 问卷，再回退旧版 wspjyyapp
                 const result = evaluateNewForm() || evaluateLegacyForm();
+
+                if (result && result.aborted) {
+                    alert('⚠️ 未能识别新版问卷实例，已取消批量操作以避免页面卡死\n请刷新页面后重试，或将浏览器控制台报错反馈到 Issue');
+                    return;
+                }
 
                 if (!result || result.total === 0) {
                     alert('⚠️ 未找到评教选项！\n可能原因：\n1. 还未进入具体评教条目\n2. 请先点击“立刻评教”打开填写问卷窗口\n3. 页面DOM结构已变更');
